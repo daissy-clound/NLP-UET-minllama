@@ -67,9 +67,22 @@ def apply_rotary_emb(
     # Then, combine these trigonometric values with the tensors query_real, query_imag,
     # key_real, and key_imag.
 
-    raise NotImplementedError
+    # theta_i = theta^(-2(i-1)/d) for i = 1..d/2
+    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device)[: (head_dim // 2)].float() / head_dim))
+    # positions m = 0..seqlen-1 -> angles m * theta_i, shape (seqlen, head_dim // 2)
+    t = torch.arange(seqlen, device=device, dtype=torch.float32)
+    angles = torch.outer(t, freqs)
+    cos = reshape_for_broadcast(torch.cos(angles), query_real)
+    sin = reshape_for_broadcast(torch.sin(angles), query_real)
 
-    query_out = None
-    key_out = None
+    # rotate each (real, imag) pair: (x1 + i*x2) * (cos + i*sin)
+    query_out_real = query_real * cos - query_imag * sin
+    query_out_imag = query_real * sin + query_imag * cos
+    key_out_real = key_real * cos - key_imag * sin
+    key_out_imag = key_real * sin + key_imag * cos
+
+    # interleave back to the original layout (..., head_dim)
+    query_out = torch.stack([query_out_real, query_out_imag], dim=-1).flatten(-2).type_as(query)
+    key_out = torch.stack([key_out_real, key_out_imag], dim=-1).flatten(-2).type_as(key)
     # Return the rotary position embeddings for the query and key tensors
     return query_out, key_out
