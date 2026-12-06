@@ -159,6 +159,22 @@ def main():
     write_table(ZS_ROWS, "zeroshot_rows.tex", with_params=False)
     write_table(FT_ROWS, "finetune_rows.tex", with_params=True)
 
+    # convergence: mean dev accuracy after the first epoch, and the epoch with the best dev acc
+    lines = []
+    for tag, name in FT_ROWS:
+        cells = [name]
+        for ds in DATASETS:
+            runs = [r for r in groups.get((ds, tag), []) if r.get("history")]
+            if runs:
+                e1 = np.mean([r["history"][0]["dev_acc"] for r in runs])
+                best_ep = sorted(1 + max(range(len(r["history"])), key=lambda i: r["history"][i]["dev_acc"])
+                                 for r in runs)
+                cells += [f"{e1:.3f}", ", ".join(map(str, best_ep))]
+            else:
+                cells += [PENDING, PENDING]
+        lines.append(" & ".join(cells) + " \\\\")
+    open(os.path.join(TABLE_DIR, "epoch1_rows.tex"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+
     # seeds used for the finetuning table
     seeds = sorted({r["seed"] for r in load("results/finetune.jsonl")})
     open(os.path.join(TABLE_DIR, "seeds.tex"), "w", encoding="utf-8").write(
