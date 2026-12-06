@@ -17,6 +17,7 @@ TABLE_DIR = sys.argv[1] if len(sys.argv) > 1 else os.path.join("..", "report", "
 DATASETS = ("sst", "cfimdb")
 
 ZS_ROWS = [
+    ("majority", "\\textit{Luôn đoán lớp phổ biến nhất (tập train)}"),
     ("prompt", "Zero-shot gốc (\\texttt{--option prompt})"),
     ("zs1", "+ đọc dự đoán tại token thật cuối cùng"),
     ("zs2", "+ causal mask \\& padding mask"),
@@ -80,6 +81,28 @@ def main():
             groups[(ds, "prompt")] = [{"seed": 1337, "dev_acc": dev, "test_acc": test,
                                        "trainable_params": 0, "seconds": None}]
 
+    # baseline finetune not re-run (SKIP_BASELINE=1): use the submitted *-finetuning-output.txt
+    for ds in DATASETS:
+        if (ds, "baseline") not in groups:
+            dev = file_acc(f"{ds}-dev-finetuning-output.txt", f"data/{ds}-dev.txt")
+            test = file_acc(f"{ds}-test-finetuning-output.txt", f"data/{ds}-test.txt")
+            if dev is not None:
+                groups[(ds, "baseline")] = [{"seed": 1337, "dev_acc": dev, "test_acc": test,
+                                             "trainable_params": None, "seconds": None}]
+
+    # reference point: always predict the most frequent training label
+    for ds in DATASETS:
+        if not os.path.exists(f"data/{ds}-train.txt"):
+            continue
+        train = [int(l.split(" ||| ")[0]) for l in open(f"data/{ds}-train.txt", encoding="utf-8")]
+        major = max(set(train), key=train.count)
+        accs = {}
+        for split in ("dev", "test"):
+            gold = [int(l.split(" ||| ")[0]) for l in open(f"data/{ds}-{split}.txt", encoding="utf-8")]
+            accs[split] = float(np.mean(np.array(gold) == major))
+        groups[(ds, "majority")] = [{"seed": 0, "dev_acc": accs["dev"], "test_acc": accs["test"],
+                                     "trainable_params": 0, "seconds": None}]
+
     def stat(ds, tag, key):
         v = [r[key] for r in groups.get((ds, tag), []) if r.get(key) is not None]
         if not v:
@@ -113,7 +136,8 @@ def main():
         have = rows  # always write every row; missing values are marked as pending
         best = {}
         for ds in DATASETS:
-            means = {t: stat(ds, t, "dev_acc")[0] for t, _ in have if stat(ds, t, "dev_acc")}
+            means = {t: stat(ds, t, "dev_acc")[0] for t, _ in have
+                     if t != "majority" and stat(ds, t, "dev_acc")}
             best[ds] = max(means, key=means.get) if means else None
         lines = []
         for tag, name in have:
@@ -128,7 +152,7 @@ def main():
             cells += [fmt(stat("sst", tag, "dev_acc"), best["sst"] == tag),
                       fmt(stat("sst", tag, "test_acc")),
                       fmt(stat("cfimdb", tag, "dev_acc"), best["cfimdb"] == tag)]
-            lines.append(" & ".join(cells) + " \\\\")
+            lines.append(" & ".join(cells) + " \\\\" + (" \\midrule" if tag == "majority" else ""))
         open(os.path.join(TABLE_DIR, fname), "w", encoding="utf-8").write("\n".join(lines) + "\n")
         print(f"wrote {os.path.join(TABLE_DIR, fname)}")
 
@@ -140,13 +164,13 @@ def main():
     open(os.path.join(TABLE_DIR, "seeds.tex"), "w", encoding="utf-8").write(
         (", ".join(map(str, seeds)) if seeds else PENDING) + "\n")
 
-    # required-part finetuning row (default seed 1337), compared to the reference
-    def seed_val(ds, key):
-        r = next((r for r in groups.get((ds, "baseline"), []) if r["seed"] == 1337), None)
-        return f"{r[key]:.3f}" if r else PENDING
+    # required-part finetuning row: accuracy of the submitted *-finetuning-output.txt files
+    def sub_val(ds, split):
+        a = file_acc(f"{ds}-{split}-finetuning-output.txt", f"data/{ds}-{split}.txt")
+        return f"{a:.3f}" if a is not None else PENDING
     open(os.path.join(TABLE_DIR, "required_finetune.tex"), "w", encoding="utf-8").write(
-        f"{seed_val('sst', 'dev_acc')} / {seed_val('sst', 'test_acc')} & 0.414 / 0.418 & "
-        f"{seed_val('cfimdb', 'dev_acc')} & 0.800\n")
+        f"{sub_val('sst', 'dev')} / {sub_val('sst', 'test')} & 0.414 / 0.418 & "
+        f"{sub_val('cfimdb', 'dev')} & 0.800\n")
 
     # copy predictions of the best advanced configuration to the *-advanced-output.txt files
     adv_tags = [t for t, _ in FT_ROWS if t != "baseline"] + [t for t, _ in ZS_ROWS if t != "prompt"]

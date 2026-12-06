@@ -2,8 +2,9 @@
 # Finetuning experiments (needs a GPU, e.g. Kaggle T4). ~2h on a T4 for everything.
 # Usage:  bash run_finetune_experiments.sh            (all seeds)
 #         SEEDS="1337" bash run_finetune_experiments.sh   (quick, one seed)
-# Seed 1337 (the default) runs last, so the required *-finetuning-output.txt files
-# come from the default command.
+#         SKIP_BASELINE=1 bash run_finetune_experiments.sh  (skip the original finetune runs)
+# All predictions go to results/outputs/; the submitted *-finetuning-output.txt files in
+# this folder are never overwritten.
 set -e
 SEEDS=${SEEDS:-"1 2 1337"}
 GPU=${GPU:---use_gpu}
@@ -17,15 +18,18 @@ for ds in sst cfimdb; do
     O=results/outputs/$ds
     L=results/logs/$ds
 
-    # B0: the original finetuning command (classifier.py), unchanged
+    # B0: the original finetuning command (classifier.py), unchanged, for comparison.
+    # Outputs go to results/outputs (the names must end in *-finetuning-output.txt for test()).
+    if [ -z "$SKIP_BASELINE" ]; then
     t0=$(date +%s)
+    TMP=results/outputs/tmp-$ds-s$seed
     python run_llama.py --option finetune --epochs 5 --lr 2e-5 --batch_size $BS $DATA \
-      --dev_out $ds-dev-finetuning-output.txt --test_out $ds-test-finetuning-output.txt \
+      --dev_out $TMP-dev-finetuning-output.txt --test_out $TMP-test-finetuning-output.txt \
       --seed $seed $GPU > $L-baseline-s$seed.log 2>&1
     rm -f finetune-5-2e-05.pt
-    cp $ds-dev-finetuning-output.txt $O-dev-baseline-s$seed.txt
-    cp $ds-test-finetuning-output.txt $O-test-baseline-s$seed.txt
-    python - "$ds" "$seed" "$BS" "$L-baseline-s$seed.log" "$(( $(date +%s) - t0 ))" <<'PY'
+    mv $TMP-dev-finetuning-output.txt $O-dev-baseline-s$seed.txt
+    mv $TMP-test-finetuning-output.txt $O-test-baseline-s$seed.txt
+    python -"$ds" "$seed" "$BS" "$L-baseline-s$seed.log" "$(( $(date +%s) - t0 ))" <<'PY'
 import json, re, sys
 ds, seed, bs, log, secs = sys.argv[1:]
 txt = open(log, encoding="utf-8", errors="ignore").read()
@@ -41,6 +45,7 @@ rec = dict(dataset=ds, method="baseline", lora_rank=0, attention_mask=False, cal
 open("results/finetune.jsonl", "a").write(json.dumps(rec) + "\n")
 print(ds, "baseline seed", seed, "dev", dev)
 PY
+    fi
 
     run_adv () {  # $1 = tag, rest = extra args
       tag=$1; shift
