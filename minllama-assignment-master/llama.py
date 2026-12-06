@@ -81,7 +81,8 @@ class Attention(nn.Module):
     def compute_query_key_value_scores(self,
                                        query: torch.Tensor,
                                        key: torch.Tensor,
-                                       value: torch.Tensor) -> torch.Tensor:
+                                       value: torch.Tensor,
+                                       mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         '''
         Jointly compute Scaled Dot Product Attention (see Section 3.2.1 in
         https://arxiv.org/abs/1706.03762 for details). The query, key, and
@@ -91,18 +92,24 @@ class Attention(nn.Module):
 
         Make sure to use attention_dropout (self.attn_dropout) on the computed
         attention matrix before applying it to the value tensor.
+
+        `mask` (optional, used only by the advanced code in advanced.py) is a boolean
+        tensor broadcastable to (bs, n_local_heads, seqlen, seqlen); True = may attend.
         '''
         # softmax(QK^T / sqrt(d_k)) V, computed for all heads at once.
         # NOTE: no causal mask is applied here, to match the reference implementation
         # that produced sanity_check.data (with a causal mask the sanity check fails).
         scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(query.shape[-1])
+        if mask is not None:
+            scores = scores.masked_fill(~mask, float('-inf'))
         attn = F.softmax(scores.float(), dim=-1).type_as(query)
         attn = self.attn_dropout(attn)
         return torch.matmul(attn, value)
 
     def forward(
         self,
-        x: torch.Tensor
+        x: torch.Tensor,
+        mask: Optional[torch.Tensor] = None
     ):
         '''
         Llama2 uses Grouped-Query Attention. The details of GQA are actually
@@ -135,7 +142,7 @@ class Attention(nn.Module):
         query = query.transpose(1, 2)  # (bs, n_local_heads, seqlen, head_dim)
         key = key.transpose(1, 2)
         value = value.transpose(1, 2)
-        output = self.compute_query_key_value_scores(query, key, value)
+        output = self.compute_query_key_value_scores(query, key, value, mask)
 
         # restore time as batch dimension and concat heads
         output = output.transpose(1, 2).contiguous().view(batch_size, seqlen, -1)
@@ -185,7 +192,7 @@ class LlamaLayer(nn.Module):
         self.attention_norm = RMSNorm(config.dim, eps=config.layer_norm_eps)
         self.ffn_norm = RMSNorm(config.dim, eps=config.layer_norm_eps)
 
-    def forward(self, x):
+    def forward(self, x, mask: Optional[torch.Tensor] = None):
         '''
         This is the forward pass of the basic transformer building block. This is a
         modernized version of the block shown on the left of Figure 1 on
@@ -200,7 +207,7 @@ class LlamaLayer(nn.Module):
         5) add a residual connection from the unnormalized self-attention output to the
            output of the feed-forward network
         '''
-        h = x + self.attention(self.attention_norm(x))
+        h = x + self.attention(self.attention_norm(x), mask)
         out = h + self.feed_forward(self.ffn_norm(h))
         return out
 
@@ -243,13 +250,25 @@ class Llama(LlamaPreTrainedModel):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, tokens: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, tokens: torch.Tensor, targets: Optional[torch.Tensor] = None,
+                attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        '''
+        attention_mask (optional, used only by advanced.py): (bs, seqlen) tensor with 1 for
+        real tokens and 0 for padding. When given, a causal + key-padding mask is applied.
+        When omitted the behaviour is unchanged (no mask), matching the reference.
+        '''
         _batch_size, seqlen = tokens.shape
         h = self.tok_embeddings(tokens)
         h = self.dropout(h)
 
+        mask = None
+        if attention_mask is not None:
+            causal = torch.tril(torch.ones(seqlen, seqlen, dtype=torch.bool, device=tokens.device))
+            key_padding = attention_mask.bool()[:, None, None, :]  # (bs, 1, 1, seqlen)
+            mask = causal[None, None, :, :] & key_padding          # (bs, 1, seqlen, seqlen)
+
         for layer in self.layers:
-            h = layer(h)
+            h = layer(h, mask)
         h = self.norm(h)
 
         if targets is not None:

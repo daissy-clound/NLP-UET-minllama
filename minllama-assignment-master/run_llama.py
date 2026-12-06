@@ -309,7 +309,7 @@ def get_args():
 	parser.add_argument("--epochs", type=int, default=5)
 	parser.add_argument("--option", type=str,
 						help='prompt: the Llama parameters are frozen; finetune: Llama parameters are updated',
-						choices=('generate', 'prompt', 'finetune'), default="generate")
+						choices=('generate', 'prompt', 'finetune', 'advanced'), default="generate")
 	parser.add_argument("--use_gpu", action='store_true')
 	parser.add_argument("--generated_sentence_low_temp_out", type=str, default="generated-sentence-temp-0.txt")
 	parser.add_argument("--generated_sentence_high_temp_out", type=str, default="generated-sentence-temp-1.txt")
@@ -321,6 +321,17 @@ def get_args():
 	parser.add_argument("--hidden_dropout_prob", type=float, default=0.3)
 	parser.add_argument("--lr", type=float, help="learning rate, default lr for 'pretrain': 1e-3, 'finetune': 1e-5",
 						default=2e-5)
+
+	# options for --option advanced (see advanced.py); all optional, defaults unchanged elsewhere
+	parser.add_argument("--adv_method", type=str, choices=('zeroshot', 'head', 'pft'), default="pft",
+						help="zeroshot: improved prompting; head: masked classifier head; pft: prompt-based finetuning")
+	parser.add_argument("--lora_rank", type=int, default=0, help="0 = full finetuning, >0 = LoRA rank")
+	parser.add_argument("--lora_alpha", type=float, default=16.0)
+	parser.add_argument("--lora_dropout", type=float, default=0.05)
+	parser.add_argument("--calibrate", action='store_true', help="contextual calibration of label scores")
+	parser.add_argument("--prompt_trailing_space", action='store_true', help="(ablation) keep the original trailing space in the prompt")
+	parser.add_argument("--no_attention_mask", action='store_true', help="(ablation) disable the causal/padding mask")
+	parser.add_argument("--results_log", type=str, default="advanced_results.jsonl")
 
 	args = parser.parse_args()
 	print(f"args: {vars(args)}")
@@ -349,5 +360,9 @@ if __name__ == "__main__":
 		# Step 4
 		# Evaluate your model on the dev and test sets
 		test(args)
+	elif args.option == "advanced":
+		# Extensions: improved zero-shot prompting, prompt-based finetuning, LoRA (see advanced.py)
+		from advanced import run_advanced
+		run_advanced(args)
 	else:
 		raise ValueError(f"Invalid option: {args.option}")
