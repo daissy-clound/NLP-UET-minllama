@@ -225,6 +225,17 @@ def write_predictions(outfile, preds, sents):
 
 
 def run_advanced(args):
+    # Never overwrite the required prompting/finetuning outputs (e.g. when --dev_out is left at
+    # its default "cfimdb-dev-prompting-output.txt"): write to <dataset>-*-advanced-output.txt.
+    ds_name = os.path.basename(args.train).split("-")[0]
+    for split in ("dev", "test"):
+        attr = f"{split}_out"
+        out = getattr(args, attr)
+        if out.endswith("prompting-output.txt") or out.endswith("finetuning-output.txt"):
+            new_out = f"{ds_name}-{split}-advanced-output.txt"
+            print(f"[advanced] --{attr} {out} is a required output file; writing to {new_out} instead")
+            setattr(args, attr, new_out)
+
     device = torch.device("cuda") if args.use_gpu else torch.device("cpu")
     tokenizer = Tokenizer(args.max_sentence_len)
     label_names = json.load(open(args.label_names, "r"))
