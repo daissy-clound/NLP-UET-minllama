@@ -332,6 +332,10 @@ def get_args():
 	parser.add_argument("--prompt_trailing_space", action='store_true', help="(ablation) keep the original trailing space in the prompt")
 	parser.add_argument("--no_attention_mask", action='store_true', help="(ablation) disable the causal/padding mask")
 	parser.add_argument("--results_log", type=str, default="advanced_results.jsonl")
+	parser.add_argument("--tune_class_bias", type=str, choices=('none', 'macro_f1', 'accuracy'), default="none",
+						help="post-hoc per-class bias tuned on dev (fixes under-predicted classes)")
+	parser.add_argument("--save_scores", type=str, default=None,
+						help="path prefix: save dev/test label log-probs to <prefix>-{dev,test}.npy")
 
 	args = parser.parse_args()
 	print(f"args: {vars(args)}")

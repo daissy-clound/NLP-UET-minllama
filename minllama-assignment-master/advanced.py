@@ -16,6 +16,12 @@ Implemented:
      train the LM head itself to put mass on the label words after the prompt
   4. LoRA (Hu et al., 2021, https://arxiv.org/abs/2106.09685) for parameter-efficient
      finetuning; combinable with 2 and 3.
+  5. Optional post-hoc per-class bias (decision-threshold) tuning on dev (--tune_class_bias):
+     the finetuned SST model under-predicts the extreme classes (e.g. "very positive" is
+     predicted for ~6% of test sentences vs 18% in the data). A bias b_k is added to each
+     label's log-probability, tuned on dev only, then applied unchanged to test.
+     --save_scores also dumps the label log-probabilities for offline analysis/ensembling
+     (see analyze_class_bias.py).
 """
 import copy
 import json
@@ -192,9 +198,10 @@ def to_device(batch, device):
 
 
 @torch.no_grad()
-def predict(model, dataloader, device, calibration: Optional[torch.Tensor] = None):
+def predict(model, dataloader, device, calibration: Optional[torch.Tensor] = None,
+            return_scores: bool = False):
     model.eval()
-    preds, golds, sents = [], [], []
+    preds, golds, sents, all_scores = [], [], [], []
     for batch in tqdm(dataloader, desc="eval", leave=False):
         b = to_device(batch, device)
         scores = model(b["input_ids"], b["attention_mask"], b["lengths"])
@@ -204,8 +211,62 @@ def predict(model, dataloader, device, calibration: Optional[torch.Tensor] = Non
         preds.extend(scores.argmax(-1).tolist())
         golds.extend(batch["labels"].tolist())
         sents.extend(batch["sents"])
+        if return_scores:
+            # log-probabilities renormalised over the label set (same argmax as `scores`)
+            all_scores.append(F.log_softmax(scores.float(), dim=-1).cpu().numpy())
     acc = float(np.mean(np.array(preds) == np.array(golds)))
+    if return_scores:
+        return acc, preds, sents, np.concatenate(all_scores), np.array(golds)
     return acc, preds, sents
+
+
+# --------------------------------------------------------------------------------------
+# Post-hoc per-class bias (decision-threshold) tuning
+# --------------------------------------------------------------------------------------
+def macro_f1(preds: np.ndarray, golds: np.ndarray, num_labels: int) -> float:
+    f1s = []
+    for k in range(num_labels):
+        tp = np.sum((preds == k) & (golds == k))
+        fp = np.sum((preds == k) & (golds != k))
+        fn = np.sum((preds != k) & (golds == k))
+        f1s.append(0.0 if tp == 0 else 2 * tp / (2 * tp + fp + fn))
+    return float(np.mean(f1s))
+
+
+def bias_objective(scores: np.ndarray, golds: np.ndarray, bias: np.ndarray, objective: str):
+    """Returns a tuple compared lexicographically: (main objective, accuracy)."""
+    preds = (scores + bias).argmax(-1)
+    acc = float(np.mean(preds == golds))
+    if objective == "accuracy":
+        return (acc, macro_f1(preds, golds, scores.shape[1]))
+    return (macro_f1(preds, golds, scores.shape[1]), acc)
+
+
+def tune_class_bias(scores: np.ndarray, golds: np.ndarray, objective: str = "macro_f1",
+                    grid=np.round(np.arange(-2.0, 2.0001, 0.05), 2), rounds: int = 4) -> np.ndarray:
+    """Coordinate ascent over per-class biases added to the label log-probabilities.
+
+    Tuned on dev only. Starts from zero (= the plain argmax), so the dev objective can only
+    improve; class 0 is kept at 0 because only bias differences change the argmax.
+    """
+    num_labels = scores.shape[1]
+    bias = np.zeros(num_labels)
+    best = bias_objective(scores, golds, bias, objective)
+    for _ in range(rounds):
+        changed = False
+        for k in range(1, num_labels):
+            for v in grid:
+                cand = bias.copy()
+                cand[k] = v
+                val = bias_objective(scores, golds, cand, objective)
+                # strict improvement; on ties prefer the smaller |bias| (closer to plain argmax)
+                if val > best or (val == best and abs(v) < abs(bias[k])):
+                    if val > best:
+                        changed = True
+                    best, bias = val, cand
+        if not changed:
+            break
+    return bias
 
 
 @torch.no_grad()
@@ -304,8 +365,38 @@ def run_advanced(args):
         calibration = content_free_prior(model, collator, device)
         print(f"[advanced] content-free prior: {calibration.exp().tolist()}")
 
-    dev_acc, dev_pred, dev_sents = predict(model, dev_loader, device, calibration)
-    test_acc, test_pred, test_sents = predict(model, test_loader, device, calibration)
+    tune = getattr(args, "tune_class_bias", "none")
+    save_scores = getattr(args, "save_scores", None)
+    extra = {}
+    if tune == "none" and not save_scores:
+        # original path (used for every submitted / reported run so far)
+        dev_acc, dev_pred, dev_sents = predict(model, dev_loader, device, calibration)
+        test_acc, test_pred, test_sents = predict(model, test_loader, device, calibration)
+    else:
+        dev_acc, dev_pred, dev_sents, dev_scores, dev_gold = predict(
+            model, dev_loader, device, calibration, return_scores=True)
+        test_acc, test_pred, test_sents, test_scores, test_gold = predict(
+            model, test_loader, device, calibration, return_scores=True)
+        if save_scores:
+            os.makedirs(os.path.dirname(save_scores) or ".", exist_ok=True)
+            np.save(f"{save_scores}-dev.npy", dev_scores.astype(np.float32))
+            np.save(f"{save_scores}-test.npy", test_scores.astype(np.float32))
+            print(f"[advanced] saved label log-probs to {save_scores}-{{dev,test}}.npy")
+        extra = {"dev_acc_raw": dev_acc, "test_acc_raw": test_acc,
+                 "dev_macro_f1_raw": macro_f1(np.array(dev_pred), dev_gold, num_labels),
+                 "test_macro_f1_raw": macro_f1(np.array(test_pred), test_gold, num_labels)}
+        if tune != "none":
+            bias = tune_class_bias(dev_scores, dev_gold, objective=tune)
+            dev_pred = (dev_scores + bias).argmax(-1).tolist()
+            test_pred = (test_scores + bias).argmax(-1).tolist()
+            dev_acc = float(np.mean(np.array(dev_pred) == dev_gold))
+            test_acc = float(np.mean(np.array(test_pred) == test_gold))
+            print(f"[advanced] class bias tuned on dev ({tune}): {np.round(bias, 2).tolist()}")
+            print(f"[advanced] before bias: dev acc {extra['dev_acc_raw']:.3f}, "
+                  f"test acc {extra['test_acc_raw']:.3f} (dev acc after bias is optimistic)")
+            extra.update({"tune_class_bias": tune, "class_bias": [float(x) for x in bias],
+                          "dev_macro_f1": macro_f1(np.array(dev_pred), dev_gold, num_labels),
+                          "test_macro_f1": macro_f1(np.array(test_pred), test_gold, num_labels)})
     print(f"dev acc :: {dev_acc:.3f}")
     print(f"test acc :: {test_acc:.3f}")
     write_predictions(args.dev_out, dev_pred, dev_sents)
@@ -321,5 +412,6 @@ def run_advanced(args):
         "seconds": round(time.time() - start, 1),
         "dev_out": args.dev_out, "test_out": args.test_out,
     }
+    record.update(extra)
     with open(args.results_log, "a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
